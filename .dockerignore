@@ -22,3 +22,4 @@ vault.json
 docker-compose.yml
 Dockerfile
 .dockerignore
+.github

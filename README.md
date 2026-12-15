@@ -1,5 +1,11 @@
 # secure-password-manager
 
+[![ci](https://github.com/anirvanbagchi/secure-password-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/anirvanbagchi/secure-password-manager/actions/workflows/ci.yml)
+[![codeql](https://github.com/anirvanbagchi/secure-password-manager/actions/workflows/codeql.yml/badge.svg)](https://github.com/anirvanbagchi/secure-password-manager/actions/workflows/codeql.yml)
+![python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-3776ab)
+[![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![live demo](https://img.shields.io/badge/demo-ab1.jmistry.com-4f46e5)](https://ab1.jmistry.com)
+
 **Live demo: [ab1.jmistry.com](https://ab1.jmistry.com)** (create a throwaway vault, watch the encrypted file change, and try to break it)
 
 A local, single-user password manager written in Python. The real product is a command-line tool, `spm`. It ships alongside a small **web showcase**, a sandboxed demo site where anyone can create a throwaway vault, watch the encrypted file change on disk, and try to tamper with it.
@@ -313,6 +319,8 @@ python3 -m venv .venv
 ```
 
 The test suite runs the real PBKDF2 at 600k iterations (no test shortcuts), so it takes a little while.
+
+On every push and pull request, GitHub Actions runs the suite on Python 3.11, 3.12 and 3.13, builds the Docker image, runs the tests inside it, and smoke-tests the running container (health check, CSP header, non-root user). CodeQL scans the Python, the JavaScript and the workflows, and Dependabot proposes dependency, base-image and action updates weekly.
 
 ## Project layout
 
