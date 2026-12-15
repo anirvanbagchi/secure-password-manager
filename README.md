@@ -227,7 +227,7 @@ The vault file is one JSON document, by default `~/.spm/vault.json`, mode `0600`
 - **Sandboxes:** each browser gets an `HttpOnly`, `SameSite=Strict` session cookie and its own vault file under `SPM_DEMO_DIR`. Idle sandboxes (keys and files) are deleted after `SPM_DEMO_TTL_SECONDS` (default 1800). At most 500 sessions are kept, with the least recently used evicted first. Entry count and field sizes are capped.
 - **Under the hood panel:** shows the exact JSON on disk after each action, with site names in plaintext and secrets as ciphertext.
 - **Try to break it:** each button tampers with a *copy* of your vault (rename a site, flip a ciphertext bit, downgrade iterations, swap two passwords, forge the MAC) and shows the error that `Vault.unlock` raises. Your real sandbox file is never touched.
-- **Headers:** strict CSP (`default-src 'self'`; the only third-party allowance is Cloudflare Web Analytics, `static.cloudflareinsights.com` for its script and `cloudflareinsights.com` for its beacon), `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, and `Cache-Control: no-store` on the API.
+- **Headers:** strict CSP (`default-src 'self'`; the only third-party allowance is Cloudflare Web Analytics, `static.cloudflareinsights.com` for its script and `cloudflareinsights.com` for its beacon), HSTS (two years, when served over HTTPS), `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, a locked-down `Permissions-Policy`, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: no-store` on the API.
 - The master password is never stored. The unlocked keys live in server memory for the session, which is exactly why the site must stay a demo.
 
 Run it locally:
@@ -242,7 +242,7 @@ Then open <http://127.0.0.1:8000>. Session state is per process, so always run *
 |---|---|---|
 | `SPM_DEMO_DIR` | `~/.spm/demo` | Sandbox vault directory |
 | `SPM_DEMO_TTL_SECONDS` | `1800` | Idle sandbox lifetime |
-| `SPM_COOKIE_SECURE` | `0` | Set to `1` behind HTTPS |
+| `SPM_COOKIE_SECURE` | `0` | Set to `1` behind HTTPS: marks the cookie `Secure` and sends HSTS |
 | `SPM_HOST` / `SPM_PORT` | `0.0.0.0` / `8000` | Bind address for `spm.web.main` |
 
 ---
