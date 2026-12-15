@@ -8,6 +8,8 @@
 
 **Live demo: [ab1.jmistry.com](https://ab1.jmistry.com)** (create a throwaway vault, watch the encrypted file change, and try to break it)
 
+[![The web showcase: a sandbox vault next to the live encrypted vault file](docs/screenshot.png)](https://ab1.jmistry.com)
+
 A local, single-user password manager written in Python. The real product is a command-line tool, `spm`. It ships alongside a small **web showcase**, a sandboxed demo site where anyone can create a throwaway vault, watch the encrypted file change on disk, and try to tamper with it.
 
 - Key derivation: **PBKDF2-HMAC-SHA256**, random 16-byte salt, **600,000 iterations**
@@ -227,6 +229,8 @@ The vault file is one JSON document, by default `~/.spm/vault.json`, mode `0600`
 ---
 
 ## Web showcase
+
+![Demo: create a vault, add a typed and a generated password, then watch two tampering attacks get caught](docs/demo.gif)
 
 `spm.web` is a FastAPI app plus a single static page (no frameworks, no CDN, no inline scripts). It's built on the same `Vault` class as the CLI.
 
