@@ -17,3 +17,12 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 @pytest.fixture
 def vault_path(tmp_path: Path) -> Path:
     return tmp_path / "vaults" / "test.vault.json"
+
+
+@pytest.fixture(autouse=True)
+def fresh_rate_limits() -> None:
+    from spm import web
+
+    web.reset_rate_limits()
+    yield
+    web.reset_rate_limits()

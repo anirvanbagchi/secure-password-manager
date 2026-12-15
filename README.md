@@ -9,7 +9,7 @@ A local, single-user password manager written in Python. The real product is a c
 - Integrity: **HMAC-SHA256** over the entire vault file, under a key separated from the encryption key with HKDF
 - Atomic writes, `0600` file permissions, brief lockout after repeated wrong master passwords
 - Minimal dependencies: `cryptography` for the core, `fastapi` and `uvicorn` for the showcase
-- 225 tests covering crypto, vault, CLI, generator, web, and end-to-end tamper scenarios
+- 255 tests covering crypto, vault, CLI, generator, web, rate limiting, and end-to-end tamper scenarios
 
 > **The web showcase is a demo.** Each visitor gets a sandbox vault that is deleted after 30 minutes of inactivity. Don't put real passwords into a hosted demo. Use the CLI on your own machine for that.
 
@@ -227,6 +227,12 @@ The vault file is one JSON document, by default `~/.spm/vault.json`, mode `0600`
 - **Sandboxes:** each browser gets an `HttpOnly`, `SameSite=Strict` session cookie and its own vault file under `SPM_DEMO_DIR`. Idle sandboxes (keys and files) are deleted after `SPM_DEMO_TTL_SECONDS` (default 1800). At most 500 sessions are kept, with the least recently used evicted first. Entry count and field sizes are capped.
 - **Under the hood panel:** shows the exact JSON on disk after each action, with site names in plaintext and secrets as ciphertext.
 - **Try to break it:** each button tampers with a *copy* of your vault (rename a site, flip a ciphertext bit, downgrade iterations, swap two passwords, forge the MAC) and shows the error that `Vault.unlock` raises. Your real sandbox file is never touched.
+- **Rate limiting** (in-process token buckets, per client IP):
+  - 20 key-derivation requests (create, unlock, tamper) per minute;
+  - 20 new sandbox sessions per 10 minutes, so nobody can flood the 500-session table and evict other visitors;
+  - 300 API requests per minute overall.
+
+  Over the limit, the API returns `429` with a `Retry-After` header. Separately, at most 2 PBKDF2 derivations run at once across all clients; a request that waits more than 15 s gets `503 busy`. Per-IP limits are for fairness, while the global cap is what protects the CPU, even from a client that fakes its IP.
 - **Headers:** strict CSP (`default-src 'self'`; the only third-party allowance is Cloudflare Web Analytics, `static.cloudflareinsights.com` for its script and `cloudflareinsights.com` for its beacon), HSTS (two years, when served over HTTPS), `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, a locked-down `Permissions-Policy`, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: no-store` on the API.
 - The master password is never stored. The unlocked keys live in server memory for the session, which is exactly why the site must stay a demo.
 
@@ -243,6 +249,7 @@ Then open <http://127.0.0.1:8000>. Session state is per process, so always run *
 | `SPM_DEMO_DIR` | `~/.spm/demo` | Sandbox vault directory |
 | `SPM_DEMO_TTL_SECONDS` | `1800` | Idle sandbox lifetime |
 | `SPM_COOKIE_SECURE` | `0` | Set to `1` behind HTTPS: marks the cookie `Secure` and sends HSTS |
+| `SPM_CLIENT_IP_HEADER` | unset (`CF-Connecting-IP` in the Docker image) | Header that carries the real client IP from a trusted proxy. When unset, the connection's peer address is used |
 | `SPM_HOST` / `SPM_PORT` | `0.0.0.0` / `8000` | Bind address for `spm.web.main` |
 
 ---
@@ -316,6 +323,7 @@ src/spm/
   cli.py         argparse CLI (spm)
   generator.py   secrets-based password generator
   web.py         FastAPI showcase
+  ratelimit.py   per-client token buckets and a global key-derivation gate
   static/        showcase frontend (HTML/CSS/JS)
   errors.py      shared exception types
 tests/           unit tests per module + end-to-end integration tests

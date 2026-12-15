@@ -459,6 +459,14 @@ The masked entry is `{"site","username","password":"********","notes","created_a
 
 **Tamper demo:** `target` is one of `"site_name"`, `"ciphertext"`, `"iterations"`, `"swap_passwords"`, `"mac"`. Copy the session's vault file to a fresh temporary directory, apply the change to the **copy** (rename the first entry's site; flip one bit in the first entry's password ciphertext; change iterations to 100000, a downgrade below the minimum, which must be rejected as tampering; swap the first two entries' password blobs, which returns 400 if there are fewer than 2 entries; replace the mac with a different valid base64 mac), then call `Vault.unlock(copy, master_password)` and delete the temp directory. The response is `200 {"target", "detected": bool, "error": "<exception class name or null>", "message": "<str(exc) or 'vault unlocked normally'>", "diff": "<short human description of what was changed>"}`. A wrong master password gives `detected: false, error: "WrongMasterPasswordError"`. The real vault file and its attempts file must never be touched. Entries that require at least one entry return `400` when the vault is empty.
 
+### Rate limiting (added after integration; lives in `src/spm/ratelimit.py`, owned by the orchestrator)
+Every `/api/*` request is charged to a client key from `ratelimit.client_key`: the `SPM_CLIENT_IP_HEADER` value if set and a valid IP, otherwise the peer address, with IPv6 grouped by /64. The limits are:
+- `api_limiter`: 300 per 60 s.
+- `kdf_limiter`: 20 per 60 s, for `POST /api/vault`, `/api/unlock` and `/api/vault/tamper`.
+- `session_limiter`: 20 per 600 s, charged only when the request has no known session cookie.
+
+Over a limit, the response is `429 {"error": "rate_limited", "message", "retry_after"}` plus a `Retry-After` header. Key derivation runs inside `kdf_gate`, which allows 2 concurrent slots and waits up to 15 s. A timeout gives `503 {"error": "busy", "retry_after": 5}`. `web.reset_rate_limits()` clears all buckets (tests call it).
+
 ### Security headers (middleware on every response)
 `Content-Security-Policy: default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; connect-src 'self' https://cloudflareinsights.com; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `Strict-Transport-Security: max-age=63072000; includeSubDomains` only when `SPM_COOKIE_SECURE=1`, and `Cache-Control: no-store` on `/api/*`. `/` and `/healthz` also answer `HEAD`.
 

@@ -12,10 +12,10 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncIterator, Iterator, Literal
 
 import uvicorn
 from fastapi import FastAPI, Request, Response
@@ -27,6 +27,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from spm import generator
 from spm.crypto import IV_SIZE
+from spm.ratelimit import ConcurrencyGate, RateLimiter, client_key
 from spm.errors import (
     DecryptionError,
     EntryExistsError,
@@ -69,6 +70,21 @@ SECURITY_HEADERS = {
     "Cross-Origin-Resource-Policy": "same-origin",
 }
 HSTS_VALUE = "max-age=63072000; includeSubDomains"
+
+KDF_ENDPOINTS = frozenset({("POST", "/api/vault"), ("POST", "/api/unlock"), ("POST", "/api/vault/tamper")})
+api_limiter = RateLimiter(capacity=300, period=60)
+kdf_limiter = RateLimiter(capacity=20, period=60)
+session_limiter = RateLimiter(capacity=20, period=600)
+kdf_gate = ConcurrencyGate(slots=2, timeout=15.0)
+
+
+def reset_rate_limits() -> None:
+    for limiter in (api_limiter, kdf_limiter, session_limiter):
+        limiter.reset()
+
+
+def _client_ip_header() -> str:
+    return os.environ.get("SPM_CLIENT_IP_HEADER", "")
 
 
 @dataclass
@@ -262,10 +278,58 @@ async def _spm_error(_: Request, exc: SPMError) -> JSONResponse:
     return _error(400, "invalid", str(exc) or "Request failed.")
 
 
+def _known_session(cookie: str | None) -> bool:
+    with _registry_lock:
+        return bool(cookie) and cookie in _sessions
+
+
+def _rate_limit_wait(request: Request) -> float:
+    peer = request.client.host if request.client else None
+    key = client_key(peer, request.headers, _client_ip_header())
+    path = request.url.path
+    wait = api_limiter.hit(key)
+    if not wait and (request.method, path) in KDF_ENDPOINTS:
+        wait = kdf_limiter.hit(key)
+    if not wait and path != "/api/generate" and not _known_session(request.cookies.get(COOKIE_NAME)):
+        wait = session_limiter.hit(key)
+    return wait
+
+
+def _rate_limited(wait: float) -> JSONResponse:
+    seconds = max(1, math.ceil(wait))
+    response = _error(
+        429, "rate_limited", f"Too many requests. Try again in {seconds} seconds.", retry_after=seconds
+    )
+    response.headers["Retry-After"] = str(seconds)
+    return response
+
+
+@contextmanager
+def _kdf_slot() -> Iterator[None]:
+    with kdf_gate.slot() as acquired:
+        if not acquired:
+            raise ApiError(503, "busy", "The demo is busy right now. Try again in a few seconds.", retry_after=5)
+        yield
+
+
+def _apply_headers(response: Response, path: str) -> Response:
+    for name, value in SECURITY_HEADERS.items():
+        response.headers[name] = value
+    if _cookie_secure():
+        response.headers["Strict-Transport-Security"] = HSTS_VALUE
+    if path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.middleware("http")
 async def _session_and_headers(request: Request, call_next: Any) -> Response:
     path = request.url.path
     issued: str | None = None
+    if path.startswith("/api/"):
+        wait = _rate_limit_wait(request)
+        if wait > 0:
+            return _apply_headers(_rate_limited(wait), path)
     if path.startswith("/api/") and path != "/api/generate":
         session, created = _acquire(request.cookies.get(COOKIE_NAME))
         request.state.session = session
@@ -283,13 +347,7 @@ async def _session_and_headers(request: Request, call_next: Any) -> Response:
             path="/",
             secure=_cookie_secure(),
         )
-    for name, value in SECURITY_HEADERS.items():
-        response.headers[name] = value
-    if _cookie_secure():
-        response.headers["Strict-Transport-Security"] = HSTS_VALUE
-    if path.startswith("/api/"):
-        response.headers["Cache-Control"] = "no-store"
-    return response
+    return _apply_headers(response, path)
 
 
 class MasterBody(BaseModel):
@@ -383,7 +441,8 @@ def create_vault(body: MasterBody, request: Request) -> dict[str, bool]:
         )
     with session.lock:
         _ensure_demo_dir()
-        session.vault = Vault.create(_vault_path(session.sid), body.master_password)
+        with _kdf_slot():
+            session.vault = Vault.create(_vault_path(session.sid), body.master_password)
     return {"has_vault": True, "unlocked": True}
 
 
@@ -399,7 +458,8 @@ def delete_vault(request: Request) -> Response:
 def unlock(body: MasterBody, request: Request) -> dict[str, bool]:
     session = _session(request)
     with session.lock:
-        session.vault = Vault.unlock(_vault_path(session.sid), body.master_password)
+        with _kdf_slot():
+            session.vault = Vault.unlock(_vault_path(session.sid), body.master_password)
     return {"unlocked": True}
 
 
@@ -540,7 +600,8 @@ def tamper(body: TamperBody, request: Request) -> dict[str, Any]:
         error: str | None = None
         message = "vault unlocked normally"
         try:
-            Vault.unlock(copy, body.master_password)
+            with _kdf_slot():
+                Vault.unlock(copy, body.master_password)
         except SPMError as exc:
             error = type(exc).__name__
             message = str(exc) or error

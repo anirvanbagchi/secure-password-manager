@@ -20,7 +20,8 @@ ENV HOME=/home/spm \
     SPM_VAULT=/data/vault.json \
     SPM_DEMO_DIR=/data/demo \
     SPM_HOST=0.0.0.0 \
-    SPM_PORT=8000
+    SPM_PORT=8000 \
+    SPM_CLIENT_IP_HEADER=CF-Connecting-IP
 
 
 FROM base AS test
