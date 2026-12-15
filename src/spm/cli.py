@@ -247,7 +247,8 @@ def _describe(exc: Exception) -> str:
         base = "vault file is corrupted or has been tampered with"
         return f"{base} ({detail})" if detail and detail != base else base
     if isinstance(exc, VaultLockedOutError):
-        return f"too many failed attempts; try again in {int(exc.retry_after) + 1} seconds"
+        seconds = int(exc.retry_after) + 1
+        return f"too many failed attempts; try again in {seconds} second{'' if seconds == 1 else 's'}"
     if isinstance(exc, EntryNotFoundError):
         return f"no entry found for '{exc.site}'"
     if isinstance(exc, EntryExistsError):

@@ -275,7 +275,7 @@ async def _locked_out(_: Request, exc: VaultLockedOutError) -> JSONResponse:
     return _error(
         423,
         "locked_out",
-        f"Too many wrong passwords. Try again in {retry_after} seconds.",
+        f"Too many wrong passwords. Try again in {retry_after} second{'' if retry_after == 1 else 's'}.",
         retry_after=retry_after,
     )
 
@@ -305,7 +305,10 @@ def _rate_limit_wait(request: Request) -> float:
 def _rate_limited(wait: float) -> JSONResponse:
     seconds = max(1, math.ceil(wait))
     response = _error(
-        429, "rate_limited", f"Too many requests. Try again in {seconds} seconds.", retry_after=seconds
+        429,
+        "rate_limited",
+        f"Too many requests. Try again in {seconds} second{'' if seconds == 1 else 's'}.",
+        retry_after=seconds,
     )
     response.headers["Retry-After"] = str(seconds)
     return response

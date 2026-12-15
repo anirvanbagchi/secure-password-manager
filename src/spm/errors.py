@@ -48,5 +48,6 @@ class VaultExistsError(SPMError):
 class VaultLockedOutError(SPMError):
     def __init__(self, retry_after: float) -> None:
         seconds = max(1, math.ceil(retry_after))
-        super().__init__(f"too many failed master password attempts; try again in {seconds} seconds")
+        unit = "second" if seconds == 1 else "seconds"
+        super().__init__(f"too many failed master password attempts; try again in {seconds} {unit}")
         self.retry_after = retry_after
