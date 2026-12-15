@@ -15,12 +15,13 @@ Virtualenv: `.venv/` already has `cryptography` and `pytest` installed. Run test
 1. **File ownership is strict.** Edit only the files assigned to you below. Do not create, edit, rename, or delete any other file. If you think a file you don't own needs a change, message the orchestrator.
 2. **No git.** Do not run `git add`, `commit`, `stash`, `checkout`, `reset`, `rebase`, or anything else that changes the repository. The orchestrator commits.
 3. **No comments in code.** No `#` comments and no docstrings, in source or tests. Use clear names instead.
-4. **Dependencies:** standard library plus `cryptography` only. Tests use `pytest` only.
+4. **Dependencies:** standard library plus `cryptography` only. The one exception is `src/spm/web.py`, which may also use `fastapi` and `uvicorn`. Tests use `pytest`, and `tests/test_web.py` may also use `fastapi.testclient` (backed by `httpx`).
 5. Use type hints on every public function. `from __future__ import annotations` is allowed.
 6. Use `secrets` or `os.urandom` for all randomness. **Never** use `random`.
 7. Never print, log, or put secrets (master password, keys, entry passwords) into exception messages.
 8. Your tests must pass with `.venv/bin/python -m pytest tests/<your test file>`. Keep them fast: each PBKDF2 derivation at 600,000 iterations costs about 0.2 to 0.5 s, so share derived keys and unlocked vaults through module- or session-scoped fixtures where you can.
-9. `tests/conftest.py` (orchestrator-owned) gives every test an isolated `HOME`, clears `SPM_VAULT`, and provides a `vault_path` fixture (a not-yet-existing path in a not-yet-existing directory under `tmp_path`).
+9. **When you finish**, run your tests one last time, then send a message to session `password-project-1` that starts with `DONE`, lists your files, and gives your test count. If you're blocked, send a message starting with `BLOCKED` instead.
+10. `tests/conftest.py` (orchestrator-owned) gives every test an isolated `HOME`, clears `SPM_VAULT`, and provides a `vault_path` fixture (a not-yet-existing path in a not-yet-existing directory under `tmp_path`).
 
 ### File ownership
 
@@ -34,11 +35,14 @@ Virtualenv: `.venv/` already has `cryptography` and `pytest` installed. Run test
 | `src/spm/generator.py` | **Worker 3** |
 | `tests/test_cli.py` | **Worker 3** |
 | `tests/test_generator.py` | **Worker 3** |
+| `src/spm/web.py`, `src/spm/static/*` | **Worker 1** (second assignment, after crypto) |
+| `tests/test_web.py` | **Worker 1** (second assignment, after crypto) |
 | `src/spm/__init__.py`, `src/spm/__main__.py`, `src/spm/errors.py` | Orchestrator |
 | `tests/conftest.py`, `tests/test_integration.py` | Orchestrator |
-| `pyproject.toml`, `requirements.txt`, `.gitignore`, `CONTRACT.md`, `README.md` | Orchestrator |
+| `pyproject.toml`, `requirements.txt`, `.gitignore`, `CONTRACT.md`, `README.md`, `LICENSE` | Orchestrator |
+| `Dockerfile`, `.dockerignore`, `docker-compose.yml` | Orchestrator |
 
-Dependency direction (no cycles): `errors` ← `crypto` ← `vault` ← `cli` → `generator`.
+Dependency direction (no cycles): `errors` ← `crypto` ← `vault` ← `cli` → `generator`, and `vault` ← `web` → `generator`.
 `crypto` must not import `vault` or `cli`. `vault` must not import `cli`.
 
 ---
@@ -396,6 +400,85 @@ Drive `main([...])` with `monkeypatch` on `getpass.getpass` and `builtins.input`
 
 ---
 
-## 6. Integration (orchestrator)
+## 6. `src/spm/web.py` + `src/spm/static/` (Worker 1, second assignment)
+
+A public **showcase site** for recruiters. It is not a real hosted password manager. Every visitor gets a throwaway sandbox vault that expires. Build it on the real `spm.vault.Vault` and `spm.generator.generate_password`. Never reimplement crypto in Python or in JS. **Start only after `crypto.py` is done and you've sent your `DONE` for it.** `vault.py` and `generator.py` are being written in parallel, so code against this contract and against §3/§4, and run your tests once they land.
+
+### App
+- `app: fastapi.FastAPI` at module level, so it runs with `uvicorn spm.web:app --host 0.0.0.0 --port 8000`.
+- `def main() -> None` runs uvicorn with host `os.environ.get("SPM_HOST", "0.0.0.0")` and port `int(os.environ.get("SPM_PORT", "8000"))`. (The orchestrator may add a `spm-web` script entry for it.)
+- Configuration is read from the environment **at request time or app-startup time** (not import time), so tests can monkeypatch it:
+  - `SPM_DEMO_DIR` (default `Path.home() / ".spm" / "demo"`): where sandbox vault files live (`<dir>/<sha256(session_id) hex>.vault.json`). Create it with mode `0o700`.
+  - `SPM_COOKIE_SECURE` (`"1"` sets the `Secure` flag on the cookie; default `"0"`).
+  - `SPM_DEMO_TTL_SECONDS` (default `1800`): idle time after which a sandbox's vault file, attempts file, and in-memory keys are deleted.
+- Module constants: `MAX_SESSIONS = 500` (when exceeded, evict the least recently used session and delete its files), `MAX_ENTRIES = 50`, `MAX_SITE = 100`, `MAX_USERNAME = 200`, `MAX_PASSWORD = 256`, `MAX_NOTES = 2000`, `MIN_MASTER_PASSWORD_LENGTH = 8`.
+- Expiry sweep: on every request, purge every session idle longer than the TTL. A background task is optional.
+
+### Sessions
+- Cookie `spm_demo`, value `secrets.token_urlsafe(32)`, `HttpOnly`, `SameSite=Strict`, `Path=/`, `Secure` per env. It is issued on the first `/api/*` request that lacks a valid one.
+- In memory, keep `session_id -> {vault: Vault | None, last_seen: float}`. The unlocked `Vault` (and so its keys) lives only in process memory. The master password is **never** stored.
+- State is per process. Run uvicorn with **one worker**, and the README will say so.
+
+### JSON API
+Bodies are Pydantic models. Every error response is `{"error": "<code>", "message": "<human text>"}`, with these mappings:
+
+| Condition | HTTP | `error` |
+|---|---|---|
+| validation / `ValueError` / limit exceeded | 400 | `invalid` |
+| vault not unlocked for this session | 401 | `locked` |
+| `WrongMasterPasswordError` | 401 | `wrong_password` |
+| no sandbox vault yet | 404 | `no_vault` |
+| `EntryNotFoundError` | 404 | `not_found` |
+| `EntryExistsError` / `VaultExistsError` | 409 | `exists` |
+| `TamperedVaultError` | 422 | `tampered` |
+| `VaultLockedOutError` | 423 | `locked_out`, plus `"retry_after": <int seconds>` |
+
+FastAPI's own 422 validation responses must also be converted to `400 invalid` in the same shape.
+
+| Method and path | Body | Success |
+|---|---|---|
+| `GET /` | | `index.html` |
+| `GET /static/*` | | static assets |
+| `GET /healthz` | | `200 {"status": "ok"}` (no session) |
+| `GET /api/state` | | `{"has_vault": bool, "unlocked": bool, "expires_in": int}` |
+| `POST /api/vault` | `{"master_password"}` | `201`. Creates the sandbox vault and leaves it unlocked. A master password under 8 chars gets 400. |
+| `DELETE /api/vault` | | `204`. Deletes the sandbox vault and attempts file and forgets the keys. |
+| `POST /api/unlock` | `{"master_password"}` | `200 {"unlocked": true}` |
+| `POST /api/lock` | | `200 {"unlocked": false}`. Drops the in-memory `Vault`. |
+| `GET /api/entries?q=` | | `{"sites": [...]}` (`search(q)`, or `list_sites()` if `q` is empty) |
+| `POST /api/entries` | `{"site", "username"="", "password"=null, "notes"="", "generate"=false, "length"=20, "use_symbols"=true}` | `201` with an entry JSON whose password is masked. Exactly one of `password` or `generate=true` is required. |
+| `GET /api/entries/{site}` | | `200 {"site","username","password","notes","created_at","updated_at"}` (the password is revealed here, since this is a demo) |
+| `PUT /api/entries/{site}` | `{"username"?, "password"?, "notes"?, "new_site"?, "generate"=false, "length"=20, "use_symbols"=true}` | `200` with the masked entry |
+| `DELETE /api/entries/{site}` | | `204` |
+| `POST /api/generate` | `{"length"=20, "use_symbols"=true}` | `{"password"}` (no session needed) |
+| `GET /api/vault/raw` | | `{"path": "vault.json", "content": "<exact on-disk file text>"}`. This works even while the vault is locked. It must not reveal the real server path. |
+| `POST /api/vault/tamper` | `{"target", "master_password"}` | See below. |
+
+The masked entry is `{"site","username","password":"********","notes","created_at","updated_at"}`.
+
+**Tamper demo:** `target` is one of `"site_name"`, `"ciphertext"`, `"iterations"`, `"swap_passwords"`, `"mac"`. Copy the session's vault file to a fresh temporary directory, apply the change to the **copy** (rename the first entry's site; flip one bit in the first entry's password ciphertext; change iterations to 600001; swap the first two entries' password blobs, which returns 400 if there are fewer than 2 entries; replace the mac with a different valid base64 mac), then call `Vault.unlock(copy, master_password)` and delete the temp directory. The response is `200 {"target", "detected": bool, "error": "<exception class name or null>", "message": "<str(exc) or 'vault unlocked normally'>", "diff": "<short human description of what was changed>"}`. A wrong master password gives `detected: false, error: "WrongMasterPasswordError"`. The real vault file and its attempts file must never be touched. Entries that require at least one entry return `400` when the vault is empty.
+
+### Security headers (middleware on every response)
+`Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, and `Cache-Control: no-store` on `/api/*`.
+
+### Frontend (`src/spm/static/index.html`, `app.js`, `style.css`)
+- Vanilla HTML/CSS/JS. No frameworks, no CDN, no inline scripts or styles (the CSP forbids them), and no build step. Insert user data with `textContent` only, never `innerHTML`.
+- It must look polished: this is the recruiter-facing page. Use a clean, modern, responsive layout (it should work on mobile), a light/dark theme via `prefers-color-scheme`, readable type, and clear empty/loading/error states.
+- Sections:
+  1. Header with project name, a one-line pitch, and a link to the GitHub repo (`https://github.com/anirvanbagchi/secure-password-manager`).
+  2. A persistent banner: "Demo sandbox — don't enter real passwords. Your vault is deleted after 30 minutes of inactivity."
+  3. Create / unlock / lock / reset vault.
+  4. Entries: search box, list, add form (with a "Generate" button using `/api/generate`), detail view with a show/hide password toggle and a copy button, edit, and delete with confirmation.
+  5. "Under the hood": the live raw vault JSON from `/api/vault/raw`, refreshed after every change, with a short legend explaining which fields are plaintext vs encrypted, plus the KDF parameters.
+  6. "Try to break it": a button for each tamper target, showing the detection result, and a note that 5 wrong master passwords trigger a 30 s lockout (visible if they try).
+  7. A short "How it works" explainer: PBKDF2-HMAC-SHA256 600k → HKDF → AES-256-GCM per field with AAD and fresh IVs, plus a whole-file HMAC.
+- No comments in HTML/CSS/JS either.
+
+### Tests (`tests/test_web.py`)
+Use `fastapi.testclient.TestClient(app)` with `SPM_DEMO_DIR` monkeypatched to `tmp_path`. Cover: `/healthz`; the cookie flags; a full create → add (manual and generated) → list → search → get → update → delete flow; every error code in the table; that `/api/vault/raw` contains the site but not the username, password, or notes; each tamper target being detected while the real file stays byte-identical afterwards; that tamper with a wrong password is not detected; that the security headers are present; that sessions are isolated (two clients can't see each other's entries); TTL expiry (monkeypatch `time.time` or the TTL); and that `GET /` serves HTML.
+
+---
+
+## 7. Integration (orchestrator)
 
 After the workers finish, the orchestrator reads every module against this contract, runs the full suite, adds `tests/test_integration.py` (end-to-end flows through `main` and tampering of a real vault file), writes `README.md`, and commits.

@@ -14,3 +14,4 @@ vault.json
 *.vault
 *.attempts
 *.tmp
+.spm-demo/
