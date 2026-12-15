@@ -1,5 +1,7 @@
 # secure-password-manager
 
+**Live demo: [ab1.jmistry.com](https://ab1.jmistry.com)** (create a throwaway vault, watch the encrypted file change, and try to break it)
+
 A local, single-user password manager written in Python. The real product is a command-line tool, `spm`. It ships alongside a small **web showcase**, a sandboxed demo site where anyone can create a throwaway vault, watch the encrypted file change on disk, and try to tamper with it.
 
 - Key derivation: **PBKDF2-HMAC-SHA256**, random 16-byte salt, **600,000 iterations**
@@ -225,7 +227,7 @@ The vault file is one JSON document, by default `~/.spm/vault.json`, mode `0600`
 - **Sandboxes:** each browser gets an `HttpOnly`, `SameSite=Strict` session cookie and its own vault file under `SPM_DEMO_DIR`. Idle sandboxes (keys and files) are deleted after `SPM_DEMO_TTL_SECONDS` (default 1800). At most 500 sessions are kept, with the least recently used evicted first. Entry count and field sizes are capped.
 - **Under the hood panel:** shows the exact JSON on disk after each action, with site names in plaintext and secrets as ciphertext.
 - **Try to break it:** each button tampers with a *copy* of your vault (rename a site, flip a ciphertext bit, downgrade iterations, swap two passwords, forge the MAC) and shows the error that `Vault.unlock` raises. Your real sandbox file is never touched.
-- **Headers:** strict CSP (`default-src 'self'`), `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, and `Cache-Control: no-store` on the API.
+- **Headers:** strict CSP (`default-src 'self'`; the only third-party allowance is Cloudflare Web Analytics, `static.cloudflareinsights.com` for its script and `cloudflareinsights.com` for its beacon), `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, and `Cache-Control: no-store` on the API.
 - The master password is never stored. The unlocked keys live in server memory for the session, which is exactly why the site must stay a demo.
 
 Run it locally:
