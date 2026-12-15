@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="An encrypted password vault built with PBKDF2, HKDF and AES-256-GCM. Try it live in a throwaway sandbox and attack its tamper detection.">
+  <title>Secure Password Manager: live crypto demo</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%234f46e5'/%3E%3Cpath d='M16 6l8 3v6c0 5-3.4 8.6-8 11-4.6-2.4-8-6-8-11V9z' fill='none' stroke='white' stroke-width='2.2' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="banner" role="note">
+    <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18v.01"/></svg>
+    <span><strong>Demo sandbox</strong> &mdash; don't enter real passwords. Your vault is deleted after 30 minutes of inactivity.</span>
+    <span class="banner-timer" id="expiry" hidden></span>
+  </div>
+
+  <header class="hero">
+    <div class="wrap hero-inner">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8"/><path d="M16 6l8 3v6c0 5-3.4 8.6-8 11-4.6-2.4-8-6-8-11V9z"/></svg>
+        <span class="brand-name">secure-password-manager</span>
+      </div>
+      <h1>An encrypted vault you can try to break.</h1>
+      <p class="pitch">A password manager built on PBKDF2, HKDF and AES-256-GCM, with whole-file HMAC tamper detection. Everything below runs the real code against a private sandbox vault that disappears when you leave.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="https://github.com/anirvanbagchi/secure-password-manager" target="_blank" rel="noopener noreferrer">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg>
+          View the source
+        </a>
+        <a class="btn btn-ghost" href="#how">How it works</a>
+        <a class="btn btn-ghost" href="#break">Try to break it</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="grid">
+      <div class="col">
+        <section class="card" id="vault-card" aria-labelledby="vault-title">
+          <div class="card-head">
+            <h2 id="vault-title">Sandbox vault</h2>
+            <span class="pill" id="vault-pill" data-state="loading">Loading</span>
+          </div>
+
+          <div id="vault-loading" class="muted">Checking your sandbox&hellip;</div>
+
+          <form id="create-form" class="stack" hidden autocomplete="off">
+            <p class="muted">No vault yet. Choose a master password (8+ characters) to create one. Use something throwaway.</p>
+            <label class="field">
+              <span>Master password</span>
+              <input type="password" id="create-password" minlength="8" maxlength="256" required autocomplete="new-password">
+            </label>
+            <button type="submit" class="btn btn-primary" id="create-button">Create vault</button>
+          </form>
+
+          <form id="unlock-form" class="stack" hidden autocomplete="off">
+            <p class="muted">Your sandbox vault is locked. Enter the master password you chose.</p>
+            <label class="field">
+              <span>Master password</span>
+              <input type="password" id="unlock-password" maxlength="256" required autocomplete="off">
+            </label>
+            <div class="inline-note" id="lockout-note" role="status" hidden></div>
+            <div class="row">
+              <button type="submit" class="btn btn-primary" id="unlock-button">Unlock</button>
+              <button type="button" class="btn btn-ghost btn-danger-text" data-action="reset">Reset sandbox</button>
+            </div>
+          </form>
+
+          <div id="unlocked-panel" class="stack" hidden>
+            <p class="muted">The vault is unlocked. Its keys live only in server memory for this session; the master password is never stored.</p>
+            <div class="row">
+              <button type="button" class="btn btn-secondary" id="lock-button">Lock</button>
+              <button type="button" class="btn btn-ghost btn-danger-text" data-action="reset">Reset sandbox</button>
+            </div>
+          </div>
+
+          <p class="form-error" id="vault-error" role="alert" hidden></p>
+          <p class="busy-note" id="vault-busy" role="status" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            Deriving the key with 600,000 PBKDF2 rounds&hellip;
+          </p>
+        </section>
+
+        <section class="card" id="entries-card" aria-labelledby="entries-title">
+          <div class="card-head">
+            <h2 id="entries-title">Entries</h2>
+            <button type="button" class="btn btn-small btn-primary" id="new-entry-button" hidden>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              New entry
+            </button>
+          </div>
+
+          <div class="empty" id="entries-locked">
+            <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+            <p id="entries-locked-text">Create or unlock the vault to manage entries.</p>
+          </div>
+
+          <div class="entries-body" id="entries-body" hidden>
+            <div class="entries-list-pane">
+              <label class="search">
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+                <span class="sr-only">Search entries</span>
+                <input type="search" id="search-input" placeholder="Search sites" autocomplete="off" maxlength="100">
+              </label>
+              <ul class="site-list" id="site-list" aria-label="Entries"></ul>
+              <p class="empty-inline" id="list-empty" hidden></p>
+            </div>
+
+            <div class="entry-pane" id="entry-pane" aria-live="polite">
+              <div class="empty" id="pane-empty">
+                <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM8 9h8M8 13h5"/></svg>
+                <p>Select an entry, or add a new one.</p>
+              </div>
+
+              <div class="detail" id="detail" hidden>
+                <div class="detail-head">
+                  <h3 id="detail-site"></h3>
+                  <div class="row">
+                    <button type="button" class="btn btn-small btn-secondary" id="edit-button">Edit</button>
+                    <button type="button" class="btn btn-small btn-ghost btn-danger-text" id="delete-button">Delete</button>
+                  </div>
+                </div>
+
+                <div class="confirm" id="delete-confirm" role="alertdialog" aria-labelledby="delete-confirm-text" hidden>
+                  <p id="delete-confirm-text"></p>
+                  <div class="row">
+                    <button type="button" class="btn btn-small btn-danger" id="delete-yes">Delete entry</button>
+                    <button type="button" class="btn btn-small btn-ghost" id="delete-no">Cancel</button>
+                  </div>
+                </div>
+
+                <dl class="facts">
+                  <div class="fact">
+                    <dt>Username</dt>
+                    <dd><span id="detail-username"></span>
+                      <button type="button" class="icon-btn" data-copy="username" aria-label="Copy username">
+                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></svg>
+                      </button>
+                    </dd>
+                  </div>
+                  <div class="fact">
+                    <dt>Password</dt>
+                    <dd>
+                      <span class="mono" id="detail-password"></span>
+                      <button type="button" class="icon-btn" id="reveal-button" aria-label="Show password" aria-pressed="false">
+                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+                      </button>
+                      <button type="button" class="icon-btn" data-copy="password" aria-label="Copy password">
+                        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></svg>
+                      </button>
+                    </dd>
+                  </div>
+                  <div class="fact">
+                    <dt>Notes</dt>
+                    <dd class="notes" id="detail-notes"></dd>
+                  </div>
+                  <div class="fact fact-meta">
+                    <dt>Created</dt>
+                    <dd id="detail-created"></dd>
+                  </div>
+                  <div class="fact fact-meta">
+                    <dt>Updated</dt>
+                    <dd id="detail-updated"></dd>
+                  </div>
+                </dl>
+              </div>
+
+              <form class="stack" id="entry-form" hidden autocomplete="off">
+                <h3 id="form-title">New entry</h3>
+                <label class="field">
+                  <span>Site</span>
+                  <input type="text" id="form-site" maxlength="100" required placeholder="github.com">
+                </label>
+                <label class="field">
+                  <span>Username</span>
+                  <input type="text" id="form-username" maxlength="200" placeholder="you@example.com" autocomplete="off">
+                </label>
+                <div class="field">
+                  <label for="form-password"><span id="form-password-label">Password</span></label>
+                  <div class="input-group">
+                    <input type="password" id="form-password" maxlength="256" autocomplete="new-password">
+                    <button type="button" class="btn btn-secondary" id="form-reveal" aria-pressed="false">Show</button>
+                    <button type="button" class="btn btn-secondary" id="form-generate">Generate</button>
+                  </div>
+                  <div class="gen-options">
+                    <label class="inline">Length
+                      <input type="number" id="gen-length" min="8" max="128" value="20">
+                    </label>
+                    <label class="inline check">
+                      <input type="checkbox" id="gen-symbols" checked> Symbols
+                    </label>
+                  </div>
+                </div>
+                <label class="field">
+                  <span>Notes</span>
+                  <textarea id="form-notes" rows="3" maxlength="2000"></textarea>
+                </label>
+                <p class="form-error" id="form-error" role="alert" hidden></p>
+                <div class="row">
+                  <button type="submit" class="btn btn-primary" id="form-submit">Save</button>
+                  <button type="button" class="btn btn-ghost" id="form-cancel">Cancel</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="col">
+        <section class="card" id="hood-card" aria-labelledby="hood-title">
+          <div class="card-head">
+            <h2 id="hood-title">Under the hood</h2>
+            <span class="pill pill-live" id="hood-live" hidden>Live</span>
+          </div>
+          <p class="muted">This is the exact file on the server, refreshed after every change. Nothing here is decrypted for display.</p>
+
+          <ul class="legend" aria-label="Legend">
+            <li><span class="swatch swatch-plain"></span><strong>Plaintext</strong> structure, site names, ids, timestamps</li>
+            <li><span class="swatch swatch-enc"></span><strong>Encrypted</strong> AES-256-GCM: username, password, notes, verifier</li>
+            <li><span class="swatch swatch-auth"></span><strong>Authenticated</strong> HMAC-SHA256 over the whole file</li>
+          </ul>
+
+          <dl class="kdf" id="kdf-params" hidden>
+            <div><dt>KDF</dt><dd id="kdf-name"></dd></div>
+            <div><dt>Iterations</dt><dd id="kdf-iterations"></dd></div>
+            <div><dt>Salt</dt><dd id="kdf-salt"></dd></div>
+            <div><dt>Cipher</dt><dd id="kdf-cipher"></dd></div>
+          </dl>
+
+          <div class="empty" id="raw-empty">
+            <svg class="empty-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h8l4 4v14H7zM15 3v4h4"/></svg>
+            <p>Create a vault to see what lands on disk.</p>
+          </div>
+          <pre class="code" id="raw-json" tabindex="0" aria-label="Raw vault file" hidden></pre>
+        </section>
+
+        <section class="card" id="break" aria-labelledby="break-title">
+          <div class="card-head">
+            <h2 id="break-title">Try to break it</h2>
+          </div>
+          <p class="muted">Each button edits a <em>copy</em> of your vault file and then tries to unlock it. Your real vault is never touched.</p>
+
+          <label class="field">
+            <span>Master password <small>(needed to attempt the unlock)</small></span>
+            <input type="password" id="break-password" maxlength="256" autocomplete="off">
+          </label>
+
+          <div class="attack-grid" id="attack-grid">
+            <button type="button" class="attack" data-target="site_name">
+              <strong>Rename a site</strong>
+              <span>Edit a plaintext field</span>
+            </button>
+            <button type="button" class="attack" data-target="ciphertext">
+              <strong>Flip one bit</strong>
+              <span>Corrupt a ciphertext</span>
+            </button>
+            <button type="button" class="attack" data-target="iterations">
+              <strong>Downgrade the KDF</strong>
+              <span>Weaken the iterations</span>
+            </button>
+            <button type="button" class="attack" data-target="swap_passwords">
+              <strong>Swap two passwords</strong>
+              <span>Move blobs between entries</span>
+            </button>
+            <button type="button" class="attack" data-target="mac">
+              <strong>Forge the HMAC</strong>
+              <span>Replace the file's tag</span>
+            </button>
+          </div>
+
+          <div class="result" id="attack-result" role="status" aria-live="polite" hidden>
+            <div class="result-head">
+              <span class="verdict" id="result-verdict"></span>
+              <code id="result-error"></code>
+            </div>
+            <p id="result-diff" class="result-diff"></p>
+            <p id="result-message" class="result-message"></p>
+          </div>
+          <p class="form-error" id="break-error" role="alert" hidden></p>
+
+          <div class="inline-note note-info">
+            <strong>Brute-force guard:</strong> enter 5 wrong master passwords in the unlock form and unlocking is blocked for 30 seconds. Go ahead and try it.
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <section class="how" id="how" aria-labelledby="how-title">
+      <h2 id="how-title">How it works</h2>
+      <p class="muted lead">Every secret goes through the same five steps. Each one closes off a specific attack.</p>
+      <ol class="steps">
+        <li class="step">
+          <span class="step-num">1</span>
+          <h3>Stretch the password</h3>
+          <p><code>PBKDF2-HMAC-SHA256</code> with a random 16-byte salt and 600,000 iterations turns your master password into a 32-byte key. Guessing offline is slow and every vault gets a different salt.</p>
+        </li>
+        <li class="step">
+          <span class="step-num">2</span>
+          <h3>Split the key</h3>
+          <p><code>HKDF-SHA256</code> derives two independent subkeys, one for encryption and one for authentication, so no key is ever used for two jobs.</p>
+        </li>
+        <li class="step">
+          <span class="step-num">3</span>
+          <h3>Encrypt each field</h3>
+          <p><code>AES-256-GCM</code> with a fresh random 12-byte IV per field. The entry id and field name go in as associated data, so a ciphertext can't be pasted into another entry or field.</p>
+        </li>
+        <li class="step">
+          <span class="step-num">4</span>
+          <h3>Seal the file</h3>
+          <p>A whole-file <code>HMAC-SHA256</code> covers everything else: salt, iteration count, site names, ids, timestamps and entry order. Changing a single byte of meaning fails the check.</p>
+        </li>
+        <li class="step">
+          <span class="step-num">5</span>
+          <h3>Write safely</h3>
+          <p>Writes are atomic (temp file, fsync, rename) with <code>0600</code> permissions, and repeated wrong passwords trigger a lockout window.</p>
+        </li>
+      </ol>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap">
+      <p>Built with Python, <code>cryptography</code> and FastAPI. This is a portfolio demo, not a hosted password service.</p>
+    </div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
