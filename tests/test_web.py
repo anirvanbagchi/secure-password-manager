@@ -371,8 +371,26 @@ def test_security_headers(client: TestClient) -> None:
         assert headers["referrer-policy"] == "no-referrer"
         assert headers["x-frame-options"] == "DENY"
         assert headers["permissions-policy"] == "camera=(), microphone=(), geolocation=()"
+        assert headers["cross-origin-opener-policy"] == "same-origin"
+        assert headers["cross-origin-resource-policy"] == "same-origin"
+        assert "strict-transport-security" not in headers
     assert client.get("/api/state").headers["cache-control"] == "no-store"
     assert client.get("/api/missing").headers["cache-control"] == "no-store"
+
+
+def test_hsts_only_when_served_over_https(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "strict-transport-security" not in client.get("/").headers
+    monkeypatch.setenv("SPM_COOKIE_SECURE", "1")
+    for path in ("/", "/healthz", "/api/state", "/static/app.js"):
+        assert client.get(path).headers["strict-transport-security"] == "max-age=63072000; includeSubDomains"
+
+
+def test_head_requests_supported(client: TestClient) -> None:
+    for path in ("/", "/healthz", "/static/style.css"):
+        response = client.head(path)
+        assert response.status_code == 200, path
+        assert response.content == b""
+        assert response.headers["x-frame-options"] == "DENY"
     assert client.get("/api/missing").headers["x-frame-options"] == "DENY"
 
 

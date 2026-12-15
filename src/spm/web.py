@@ -65,7 +65,10 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
 }
+HSTS_VALUE = "max-age=63072000; includeSubDomains"
 
 
 @dataclass
@@ -282,6 +285,8 @@ async def _session_and_headers(request: Request, call_next: Any) -> Response:
         )
     for name, value in SECURITY_HEADERS.items():
         response.headers[name] = value
+    if _cookie_secure():
+        response.headers["Strict-Transport-Security"] = HSTS_VALUE
     if path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     return response
@@ -345,12 +350,12 @@ def _entry_json(entry: Entry, reveal: bool) -> dict[str, str]:
     }
 
 
-@app.get("/", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
 def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
 
 
-@app.get("/healthz")
+@app.api_route("/healthz", methods=["GET", "HEAD"])
 def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
