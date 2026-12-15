@@ -1,0 +1,26 @@
+services:
+  spm:
+    build:
+      context: .
+      target: runtime
+    image: secure-password-manager:latest
+    restart: unless-stopped
+    environment:
+      SPM_COOKIE_SECURE: "1"
+      SPM_DEMO_TTL_SECONDS: "1800"
+    expose:
+      - "8000"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - spm-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  spm-data:
