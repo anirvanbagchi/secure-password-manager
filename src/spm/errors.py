@@ -51,3 +51,14 @@ class VaultLockedOutError(SPMError):
         unit = "second" if seconds == 1 else "seconds"
         super().__init__(f"too many failed master password attempts; try again in {seconds} {unit}")
         self.retry_after = retry_after
+
+
+class VaultChangedError(SPMError):
+    def __init__(self, path: str) -> None:
+        super().__init__(f"the vault at {path} changed on disk since it was unlocked; run the command again")
+        self.path = path
+
+
+class ClipboardUnavailableError(SPMError):
+    def __init__(self, message: str = "no clipboard tool found (install wl-clipboard, xclip or xsel)") -> None:
+        super().__init__(message)

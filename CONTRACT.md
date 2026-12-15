@@ -488,6 +488,198 @@ Use `fastapi.testclient.TestClient(app)` with `SPM_DEMO_DIR` monkeypatched to `t
 
 ---
 
+## 8. Version 2 additions: Argon2id, re-keying, safe concurrent writes, clipboard, export/import
+
+Sections 1 to 6 still apply except where this section overrides them. File ownership is unchanged, with one addition: **`src/spm/clipboard.py` and `tests/test_clipboard.py` belong to Worker 3.** `errors.py` (orchestrator) now also has:
+
+```python
+class VaultChangedError(SPMError):
+    path: str
+    def __init__(self, path: str) -> None: ...
+class ClipboardUnavailableError(SPMError):
+    def __init__(self, message: str = "no clipboard tool found (install wl-clipboard, xclip or xsel)") -> None: ...
+```
+
+### 8.1 `crypto.py` (Worker 1)
+
+New constants (exact names):
+
+```python
+MAX_ITERATIONS: int = 10_000_000
+ARGON2_MEMORY_KIB: int = 65_536
+ARGON2_ITERATIONS: int = 3
+ARGON2_LANES: int = 4
+ARGON2_MIN_MEMORY_KIB: int = 65_536
+ARGON2_MAX_MEMORY_KIB: int = 1_048_576
+ARGON2_MIN_ITERATIONS: int = 3
+ARGON2_MAX_ITERATIONS: int = 10
+ARGON2_MIN_LANES: int = 1
+ARGON2_MAX_LANES: int = 16
+```
+
+- `derive_key` (PBKDF2) also raises `ValueError` if `iterations > MAX_ITERATIONS`.
+- New function:
+  ```python
+  def derive_key_argon2id(
+      password: str,
+      salt: bytes,
+      memory_kib: int = ARGON2_MEMORY_KIB,
+      iterations: int = ARGON2_ITERATIONS,
+      lanes: int = ARGON2_LANES,
+  ) -> bytes
+  ```
+  - Uses `cryptography.hazmat.primitives.kdf.argon2.Argon2id(salt=salt, length=KEY_SIZE, iterations=iterations, lanes=lanes, memory_cost=memory_kib)`. These are the RFC 9106 "second recommended" parameters: 64 MiB, t=3, p=4.
+  - The password gets the same NFC normalization and UTF-8 encoding as `derive_key`.
+  - `ValueError` if the password is empty, the salt isn't `SALT_SIZE`, any parameter is outside its `[MIN, MAX]`, or any parameter is a `bool` (`bool` is a subclass of `int`, so check for it explicitly).
+- Tests:
+  - the RFC 9106 §5.3 Argon2id test vector, run against the library directly, to prove the installed OpenSSL supports it;
+  - `derive_key_argon2id` gives the same result as a direct `Argon2id` call with the same parameters;
+  - it's deterministic, and different salts or passwords give different keys;
+  - every bound, both min−1 and max+1, is rejected;
+  - NFC normalization;
+  - `derive_key` rejects `MAX_ITERATIONS + 1`.
+
+### 8.2 `vault.py` (Worker 2)
+
+**Format v2.** New vaults are version 2. Version 1 files are still read, and upgraded automatically (see below).
+
+```json
+"version": 2,
+"kdf": {"name": "argon2id", "salt": "<b64 16 bytes>", "memory_kib": 65536, "iterations": 3, "lanes": 4}
+```
+
+- `FORMAT_VERSION = 2`, `SUPPORTED_VERSIONS = frozenset({1, 2})`.
+- The version decides the KDF:
+  - v1 requires `kdf == {name: "pbkdf2-hmac-sha256", salt, iterations}` with `MIN_ITERATIONS <= iterations <= MAX_ITERATIONS`;
+  - v2 requires exactly `{name: "argon2id", salt, memory_kib, iterations, lanes}`, each inside its crypto bounds.
+- Any violation is a `TamperedVaultError` at the structure check, **before** any key derivation. These upper bounds stop an edited file from hanging the CLI or exhausting memory. A `bool` is never a valid int.
+- Everything else about the document (verifier, entries, AAD, HMAC over `canonical_bytes`) is unchanged.
+
+**Automatic upgrade.** After a v1 vault passes the verifier and MAC checks in `unlock`, re-key it to v2 with the same master password: call `_rekey(master_password)` (below).
+- On success, set the new read-only property `Vault.upgraded -> bool` to `True`. It is `False` in every other case.
+- If the upgrade write raises `OSError`, swallow it, keep the v1 state, leave `upgraded` as `False`, and still return the unlocked vault. It retries on the next unlock.
+- A `VaultChangedError` during the upgrade propagates.
+
+**`_rekey(new_password)`** is a private helper shared by the upgrade and `change_master_password`. It:
+1. decrypts every entry, raising `TamperedVaultError` on failure, before anything is written;
+2. generates a new salt and uses the default Argon2id parameters to derive new keys;
+3. re-encrypts the verifier and every entry field with fresh IVs under the same entry ids, keeping `created_at` and `updated_at` unchanged;
+4. persists in one atomic write.
+
+If anything fails, the in-memory state is unchanged.
+
+**New public method:**
+```python
+def change_master_password(self, new_password: str) -> None
+```
+It raises `ValueError` if `new_password == ""`, calls `_rekey`, and clears the attempts file on success. The minimum-length policy stays in the CLI.
+
+**Safe concurrent writes.**
+- Lock file: `Path(str(path) + ".lock")`, created with mode `0o600` and never deleted.
+- Every write (`create`, `add`, `update`, `delete`, the re-key, import) takes an exclusive lock on it:
+  - `fcntl.flock(fd, LOCK_EX)` on POSIX;
+  - `msvcrt.locking` on Windows;
+  - if neither module is importable, no lock.
+- While holding the lock, the write first re-reads the current vault file and compares its SHA-256 with the digest this instance recorded when it last read or wrote the file. If they differ, raise `VaultChangedError(str(path))` and write nothing. Otherwise do the atomic write, record the new digest, and release the lock.
+- `create` checks that the file doesn't exist while holding the lock.
+- `unlock` records the digest of the bytes it read.
+- The attempts file is unchanged and needs no lock.
+
+**Export and import.**
+```python
+@dataclass(frozen=True)
+class ImportResult:
+    added: int
+    overwritten: int
+    renamed: int
+    skipped: int
+
+def export_to(self, path: str | os.PathLike[str], export_password: str, *, overwrite: bool = False) -> int
+def import_from(self, path: str | os.PathLike[str], export_password: str, *, on_conflict: str = "skip") -> ImportResult
+```
+
+Export file (UTF-8 JSON, mode `0o600`, written atomically):
+```json
+{"format": "spm-export", "version": 1,
+ "kdf": {"name": "argon2id", "salt": "<b64>", "memory_kib": 65536, "iterations": 3, "lanes": 4},
+ "payload": "<b64 of encrypt(enc_key, canonical_bytes(entries), b\"spm:export:v1:\" + canonical_bytes(kdf))>"}
+```
+
+`export_to`:
+- `entries` is a list of `{site, username, password, notes, created_at, updated_at}` in vault order. `enc_key` comes from `derive_subkeys(derive_key_argon2id(export_password, salt, ...))`, so the export password is independent of the master password.
+- Returns the number of entries exported.
+- `ValueError` if `export_password == ""`. `FileExistsError` if `path` exists and `overwrite` is `False`.
+
+`import_from`:
+- Missing file → `VaultNotFoundError(str(path))`. A bad structure or bounds, or duplicate sites inside the export (casefold), → `TamperedVaultError`. A GCM failure → `WrongMasterPasswordError("wrong export password, or the export file was modified")`. A bad `on_conflict` value → `ValueError`.
+- `on_conflict` is one of:
+  - `"skip"`: keep the existing entry;
+  - `"overwrite"`: replace username, password and notes, keep the existing `created_at`, set `updated_at = now`;
+  - `"rename"`: add it as `"<site> (imported)"`, then `"<site> (imported 2)"` and so on until the name is free.
+- New entries get new ids and keep the exported timestamps. Everything is applied in **one** write, and nothing is written if nothing changes.
+
+**Tests (`tests/test_vault.py`):** update the existing tests for v2 (create now writes version 2 with argon2id). Add:
+- a v1 file (build one in the test with the real PBKDF2 path) unlocks, upgrades on disk to v2, keeps every entry and timestamp, sets `upgraded`, and opens with the same password afterwards;
+- an upgrade whose write fails (monkeypatch `os.replace` to raise `OSError`) still unlocks, `upgraded` is `False`, and the file stays v1;
+- KDF bounds in both versions, including huge `iterations` or `memory_kib`, rejected before any derivation (assert the KDF function is never called);
+- `change_master_password`: the old password fails, the new one works, the salt changed, every ciphertext changed, and the attempts file is cleared;
+- `VaultChangedError` when another `Vault` instance wrote in between (two unlocked instances of the same file), with no write happening;
+- export/import round trip, every `on_conflict` mode, a wrong export password, a tampered export payload or header, duplicates, `overwrite=False`, and mode `0o600`.
+
+### 8.3 `clipboard.py` (Worker 3)
+
+```python
+def copy(text: str) -> None
+def paste() -> str
+def clear() -> None
+```
+- **Backend selection, in this order:**
+  1. macOS: `pbcopy` / `pbpaste`;
+  2. Wayland (`WAYLAND_DISPLAY` set): `wl-copy` / `wl-paste --no-newline`;
+  3. X11 (`DISPLAY` set): `xclip -selection clipboard [-o]`, else `xsel --clipboard --input/--output`;
+  4. Windows: `powershell.exe -NoProfile -NonInteractive -Command` with `$input | Set-Clipboard` and `Get-Clipboard -Raw`.
+
+  Use `shutil.which` to find each tool. If none is found, raise `ClipboardUnavailableError()`.
+- **The text always goes through stdin**, never through argv or the environment. Use `subprocess.run(..., input=..., timeout=5, check=True)`. A failure or timeout raises `ClipboardUnavailableError("clipboard command failed")`.
+- `clear()` copies an empty string.
+- Tests use a fake backend. Expose a module-level `_find_backend()` that the tests monkeypatch, and assert the secret never appears in argv.
+
+### 8.4 `cli.py` (Worker 3)
+
+- **Upgrade notice:** after any unlock, if `vault.upgraded` is true, print `note: upgraded vault key derivation to Argon2id` to **stderr**.
+- **`passwd`:** unlocks, then prompts `"New master password: "` and `"Confirm new master password: "` with getpass. A mismatch or a password under 8 characters exits 1. Then it calls `change_master_password` and prints `Master password changed.`
+- **`view SITE --copy [--clear-after N]`:** may be combined with `--show`. `N` defaults to 30, and must be between 5 and 600 or it's a usage error (exit 2).
+  - It copies the password, then prints `Copied the password for <site>. Clearing the clipboard in <N>s (Ctrl+C clears it now).`
+  - It waits with `time.sleep` in one-second steps (tests monkeypatch it). Then, if `paste()` still equals the password, it calls `clear()` and prints `Clipboard cleared.`; otherwise it prints `Clipboard changed; left as is.`
+  - `KeyboardInterrupt` during the wait does the same check and clear immediately, then returns 0.
+  - `ClipboardUnavailableError` exits 1.
+- **`export PATH [--force]`:** unlocks, then prompts `"Export password: "` and `"Confirm export password: "` (minimum 8 characters, exit 1 on a mismatch). Prints `Exported <n> entries to <path>`. A `FileExistsError` exits 1 with `error: <path> already exists; use --force to overwrite`.
+- **`import PATH [--on-conflict {skip,overwrite,rename}]`:** the default is `skip`. Unlocks, prompts `"Export password: "` once, and prints `Imported: <a> added, <o> overwritten, <r> renamed, <s> skipped`.
+- **New exit code:** `6` for `VaultChangedError`. `ClipboardUnavailableError` and `FileExistsError` give 1.
+- **Tests:** every new command and flag, the exit codes, the upgrade notice, and Ctrl+C during the clear wait.
+
+### 8.5 `web.py` (Worker 1)
+
+- `_remove_files` and the orphan sweep also remove `<vault>.lock`. The orphan regex becomes `^[0-9a-f]{64}\.vault\.json(\.attempts|\.lock)?$`.
+- The `"iterations"` tamper target:
+  - on a v2 vault, set `kdf.memory_kib` to `1024` (below the minimum) with the diff `Downgraded kdf.memory_kib from <old> to 1024.`;
+  - on a v1 vault, keep today's change to 100000 iterations.
+- The target name stays `"iterations"` for API compatibility.
+- New sandboxes are v2 automatically through `Vault.create`.
+- Keep `tests/test_web.py` green and add tests for both points.
+- **Do not edit `src/spm/static/*`.** A separate designer is redesigning the frontend right now.
+
+### 8.6 Sequencing
+
+Worker 1 starts §8.1 now and does §8.5 once Worker 2 reports `DONE vault-v2`. Worker 2 does §8.2, coding to the §8.1 contract until it lands. Worker 3 does §8.3 and §8.4, coding to §8.2 with fakes until it lands. Same rules as before:
+- no git;
+- no comments or docstrings;
+- only your own files;
+- `DONE <topic>` or `BLOCKED <topic>` messages to `password-project-1`;
+- if a permission prompt is denied, don't work around it; report it.
+
+---
+
 ## 7. Integration (orchestrator)
 
 After the workers finish, the orchestrator reads every module against this contract, runs the full suite, adds `tests/test_integration.py` (end-to-end flows through `main` and tampering of a real vault file), writes `README.md`, and commits.

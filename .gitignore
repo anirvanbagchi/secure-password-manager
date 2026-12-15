@@ -18,3 +18,5 @@ vault.json
 
 .claude/
 design-system/
+vault.json.lock
+*.vault.json.lock
