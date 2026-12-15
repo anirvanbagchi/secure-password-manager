@@ -1,0 +1,401 @@
+# secure-password-manager: Interface Contract
+
+This document is the single source of truth for the interfaces between modules.
+If something here is ambiguous, ask the orchestrator (session `password-project-1`).
+Do not change an interface on your own.
+
+Project root: the repository root
+Package: `src/spm/` (import name `spm`). Python 3.11+.
+Virtualenv: `.venv/` already has `cryptography` and `pytest` installed. Run tests with `.venv/bin/python -m pytest`.
+
+---
+
+## 0. Ground rules (all workers)
+
+1. **File ownership is strict.** Edit only the files assigned to you below. Do not create, edit, rename, or delete any other file. If you think a file you don't own needs a change, message the orchestrator.
+2. **No git.** Do not run `git add`, `commit`, `stash`, `checkout`, `reset`, `rebase`, or anything else that changes the repository. The orchestrator commits.
+3. **No comments in code.** No `#` comments and no docstrings, in source or tests. Use clear names instead.
+4. **Dependencies:** standard library plus `cryptography` only. Tests use `pytest` only.
+5. Use type hints on every public function. `from __future__ import annotations` is allowed.
+6. Use `secrets` or `os.urandom` for all randomness. **Never** use `random`.
+7. Never print, log, or put secrets (master password, keys, entry passwords) into exception messages.
+8. Your tests must pass with `.venv/bin/python -m pytest tests/<your test file>`. Keep them fast: each PBKDF2 derivation at 600,000 iterations costs about 0.2 to 0.5 s, so share derived keys and unlocked vaults through module- or session-scoped fixtures where you can.
+9. `tests/conftest.py` (orchestrator-owned) gives every test an isolated `HOME`, clears `SPM_VAULT`, and provides a `vault_path` fixture (a not-yet-existing path in a not-yet-existing directory under `tmp_path`).
+
+### File ownership
+
+| File | Owner |
+|---|---|
+| `src/spm/crypto.py` | **Worker 1** |
+| `tests/test_crypto.py` | **Worker 1** |
+| `src/spm/vault.py` | **Worker 2** |
+| `tests/test_vault.py` | **Worker 2** |
+| `src/spm/cli.py` | **Worker 3** |
+| `src/spm/generator.py` | **Worker 3** |
+| `tests/test_cli.py` | **Worker 3** |
+| `tests/test_generator.py` | **Worker 3** |
+| `src/spm/__init__.py`, `src/spm/__main__.py`, `src/spm/errors.py` | Orchestrator |
+| `tests/conftest.py`, `tests/test_integration.py` | Orchestrator |
+| `pyproject.toml`, `requirements.txt`, `.gitignore`, `CONTRACT.md`, `README.md` | Orchestrator |
+
+Dependency direction (no cycles): `errors` ← `crypto` ← `vault` ← `cli` → `generator`.
+`crypto` must not import `vault` or `cli`. `vault` must not import `cli`.
+
+---
+
+## 1. Shared exceptions: `src/spm/errors.py` (already written, read-only for workers)
+
+```python
+class SPMError(Exception): ...
+class DecryptionError(SPMError): ...
+class WrongMasterPasswordError(SPMError): ...
+class TamperedVaultError(SPMError): ...
+class EntryNotFoundError(SPMError):
+    site: str
+    def __init__(self, site: str) -> None: ...
+class EntryExistsError(SPMError):
+    site: str
+    def __init__(self, site: str) -> None: ...
+class VaultNotFoundError(SPMError):
+    path: str
+    def __init__(self, path: str) -> None: ...
+class VaultExistsError(SPMError):
+    path: str
+    def __init__(self, path: str) -> None: ...
+class VaultLockedOutError(SPMError):
+    retry_after: float
+    def __init__(self, retry_after: float) -> None: ...
+```
+
+| Exception | Raised by | Meaning |
+|---|---|---|
+| `DecryptionError` | crypto | AES-GCM authentication failed, or the blob is malformed (too short). Low-level, so `vault` must catch it and re-raise as one of the two below. It must never reach the CLI. |
+| `WrongMasterPasswordError` | vault | The verification token did not decrypt under the derived key. |
+| `TamperedVaultError` | vault | Invalid structure, unsupported version, bad field, HMAC mismatch, or an entry field that fails to decrypt after a successful unlock. |
+| `EntryNotFoundError` | vault | No entry matches the site. |
+| `EntryExistsError` | vault | An entry with that site already exists (add, or update with `new_site`). |
+| `VaultNotFoundError` | vault | `unlock` on a path with no file. |
+| `VaultExistsError` | vault | `create` on a path that already exists. |
+| `VaultLockedOutError` | vault | `unlock` called during a lockout window. |
+
+Plain `ValueError` is used for invalid arguments (empty site, empty master password, bad lengths, wrong key or salt size). `TypeError` is not part of the contract.
+
+---
+
+## 2. `src/spm/crypto.py` (Worker 1)
+
+Use `cryptography.hazmat.primitives.kdf.pbkdf2.PBKDF2HMAC`, `cryptography.hazmat.primitives.kdf.hkdf.HKDF`, `cryptography.hazmat.primitives.ciphers.aead.AESGCM`, and `hmac`/`hashlib` from the standard library (or `cryptography.hazmat.primitives.hmac`).
+
+### Constants (exact names and values)
+
+```python
+SALT_SIZE: int = 16
+IV_SIZE: int = 12
+KEY_SIZE: int = 32
+TAG_SIZE: int = 16
+MAC_SIZE: int = 32
+MIN_ITERATIONS: int = 600_000
+DEFAULT_ITERATIONS: int = 600_000
+```
+
+### Functions
+
+```python
+def generate_salt() -> bytes
+```
+Returns `SALT_SIZE` (16) bytes from `os.urandom` / `secrets.token_bytes`.
+
+```python
+def derive_key(password: str, salt: bytes, iterations: int = DEFAULT_ITERATIONS) -> bytes
+```
+- PBKDF2-HMAC-SHA256, output length `KEY_SIZE` (32).
+- The password is normalized with `unicodedata.normalize("NFC", password)` and then encoded as UTF-8.
+- `ValueError` if `password == ""`, if `len(salt) != SALT_SIZE`, or if `iterations < MIN_ITERATIONS`.
+- Deterministic: the same inputs give the same output.
+
+```python
+def derive_subkeys(master_key: bytes) -> tuple[bytes, bytes]
+```
+- Returns `(enc_key, mac_key)`, each 32 bytes, both derived from `master_key` with HKDF-SHA256 (`salt=None`).
+- `info=b"spm-v1-encryption"` for `enc_key` and `info=b"spm-v1-mac"` for `mac_key`.
+- `ValueError` if `len(master_key) != KEY_SIZE`.
+- This gives key separation: the AES key and the HMAC key are never the same bytes.
+
+```python
+def encrypt(key: bytes, plaintext: bytes, associated_data: bytes | None = None) -> bytes
+```
+- AES-256-GCM. Generates a **fresh random 12-byte IV on every call** (never derived, never a counter, never reused).
+- Returns `iv || ciphertext || tag`, so `len(result) == IV_SIZE + len(plaintext) + TAG_SIZE`.
+- `associated_data` is authenticated but not encrypted. Decryption must pass the same AD.
+- `ValueError` if `len(key) != KEY_SIZE`.
+- An empty `plaintext` is allowed, so an empty `notes` value still gets encrypted.
+
+```python
+def decrypt(key: bytes, blob: bytes, associated_data: bytes | None = None) -> bytes
+```
+- Takes the output of `encrypt`: splits off the first `IV_SIZE` bytes as the IV and decrypts the rest.
+- Raises `spm.errors.DecryptionError` if `len(blob) < IV_SIZE + TAG_SIZE`, or if authentication fails (catch `cryptography.exceptions.InvalidTag`). Do not leak the underlying exception message. Use `raise DecryptionError(...) from None`.
+- `ValueError` if `len(key) != KEY_SIZE`.
+
+```python
+def compute_mac(key: bytes, data: bytes) -> bytes
+```
+HMAC-SHA256 of `data`. Returns `MAC_SIZE` (32) bytes. `ValueError` if `len(key) != KEY_SIZE`.
+
+```python
+def verify_mac(key: bytes, data: bytes, mac: bytes) -> bool
+```
+Constant-time comparison (`hmac.compare_digest`). Returns `True` or `False` and never raises on a mismatch or a wrong-length `mac`. `ValueError` if `len(key) != KEY_SIZE`.
+
+### Required tests (`tests/test_crypto.py`), at minimum
+- Encrypt then decrypt round trip, including empty plaintext and non-ASCII bytes.
+- Two encryptions of the same plaintext produce different IVs and different blobs.
+- Flipping any bit in the IV, the ciphertext, or the tag raises `DecryptionError`.
+- A wrong key raises `DecryptionError`. Mismatched associated data raises `DecryptionError`. A truncated blob raises `DecryptionError`.
+- `derive_key` is deterministic, changes when the salt or password changes, produces 32 bytes, and rejects `iterations < 600_000`, a bad salt length, and an empty password.
+- NFC normalization: `"é"` and `"é"` derive the same key.
+- `derive_subkeys` returns two distinct 32-byte keys, deterministic for the same input.
+- `compute_mac`/`verify_mac` round trip, rejection of tampered data, and rejection of a wrong-length mac without raising.
+- `generate_salt` returns 16 bytes and two calls differ.
+
+---
+
+## 3. `src/spm/vault.py` (Worker 2)
+
+### Module constants (exact names)
+
+```python
+FORMAT_NAME: str = "spm-vault"
+FORMAT_VERSION: int = 1
+VERIFIER_PLAINTEXT: bytes = b"spm-vault-verifier-v1"
+MAX_FAILED_ATTEMPTS: int = 5
+LOCKOUT_SECONDS: int = 30
+```
+
+`vault.py` must `import time` and call `time.time()` at call time, and must read `MAX_FAILED_ATTEMPTS` / `LOCKOUT_SECONDS` from module globals at call time, so tests can `monkeypatch` them.
+
+### On-disk format (version 1)
+
+The vault is one UTF-8 JSON file. Binary values are standard base64 (`base64.b64encode(...).decode("ascii")`).
+
+```json
+{
+  "format": "spm-vault",
+  "version": 1,
+  "kdf": {
+    "name": "pbkdf2-hmac-sha256",
+    "salt": "<b64, 16 bytes>",
+    "iterations": 600000
+  },
+  "cipher": "aes-256-gcm",
+  "verifier": "<b64 of encrypt(enc_key, VERIFIER_PLAINTEXT, b\"spm:v1:verifier\")>",
+  "entries": [
+    {
+      "id": "<32 lowercase hex chars, secrets.token_hex(16)>",
+      "site": "github.com",
+      "created_at": "2026-12-14T22:00:00Z",
+      "updated_at": "2026-12-14T22:00:00Z",
+      "username": "<b64 of encrypt(enc_key, username_utf8, aad(id, \"username\"))>",
+      "password": "<b64 of encrypt(enc_key, password_utf8, aad(id, \"password\"))>",
+      "notes":    "<b64 of encrypt(enc_key, notes_utf8, aad(id, \"notes\"))>"
+    }
+  ],
+  "mac": "<b64 of compute_mac(mac_key, canonical_bytes(document_without_mac))>"
+}
+```
+
+- **Plaintext:** `format`, `version`, `kdf`, `cipher`, `entries[].id`, `entries[].site`, `entries[].created_at`, `entries[].updated_at`.
+- **Encrypted:** `verifier`, `entries[].username`, `entries[].password`, `entries[].notes`.
+- `aad(id, field) = f"spm:v1:{id}:{field}".encode("ascii")`. This binds each ciphertext to its entry and field, so blobs can't be swapped between entries or fields.
+- Timestamps are UTC, `datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")`.
+- `canonical_bytes(obj) = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")`, where `obj` is the whole document dict with the `"mac"` key removed.
+- The HMAC covers **everything** except itself, including salt, iteration count, verifier, site names, ids, timestamps, and entry order. Editing any byte of meaning in the file is detected at unlock.
+- Keys: `master_key = derive_key(master_password, salt, iterations)`, then `enc_key, mac_key = derive_subkeys(master_key)`.
+- Entries are stored in the order they were added. Writing the file uses `json.dumps(doc, indent=2)` plus a trailing newline (pretty output is fine because the MAC uses `canonical_bytes`, not the file bytes).
+
+### Lockout state file
+
+- Path: `Path(str(vault_path) + ".attempts")`, e.g. `vault.json.attempts`.
+- Content: `{"failures": <int>, "locked_until": <float epoch seconds>}`. Written atomically with mode `0o600`.
+- It is a separate, unauthenticated file: it can't sit inside the MAC'd vault because the key is unknown when a wrong password is entered. This is a usability speed bump against repeated guessing through the tool, not protection against offline attacks. PBKDF2 is the real defense, and the README will say so.
+- If the file is missing or unparseable, treat it as `failures=0, locked_until=0`.
+
+### Atomic writes (vault file and attempts file)
+
+1. `parent.mkdir(mode=0o700, parents=True, exist_ok=True)`.
+2. `fd, tmp = tempfile.mkstemp(dir=parent, prefix="." + name + ".", suffix=".tmp")`.
+3. Write all bytes, `flush`, `os.fsync(fd)`, then `os.chmod(tmp, 0o600)`.
+4. `os.replace(tmp, path)`.
+5. Best-effort `fsync` of the parent directory (ignore `OSError`).
+6. On any exception, remove `tmp` if it still exists and re-raise.
+
+The vault file must never be left half-written.
+
+### Public API
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Entry:
+    site: str
+    username: str
+    password: str
+    notes: str
+    created_at: str
+    updated_at: str
+
+
+class Vault:
+    @classmethod
+    def create(cls, path: str | os.PathLike[str], master_password: str) -> Vault: ...
+    @classmethod
+    def unlock(cls, path: str | os.PathLike[str], master_password: str) -> Vault: ...
+    @property
+    def path(self) -> Path: ...
+    def add(self, site: str, username: str, password: str, notes: str = "") -> Entry: ...
+    def get(self, site: str) -> Entry: ...
+    def search(self, query: str) -> list[str]: ...
+    def list_sites(self) -> list[str]: ...
+    def update(
+        self,
+        site: str,
+        *,
+        username: str | None = None,
+        password: str | None = None,
+        notes: str | None = None,
+        new_site: str | None = None,
+    ) -> Entry: ...
+    def delete(self, site: str) -> None: ...
+```
+
+A `Vault` instance is always unlocked: the only ways to get one are `create` and `unlock`. It holds `enc_key` and `mac_key` in memory, never the master password. Don't expose keys as public attributes.
+
+#### Site names
+- Before use, every `site` argument is `.strip()`ped. An empty result raises `ValueError`.
+- Site names are stored as given (after stripping).
+- **Matching is case-insensitive** (`str.casefold()`), and site names are unique case-insensitively. `get("GitHub.com")` finds `github.com`, and `add("GITHUB.COM", ...)` when `github.com` exists raises `EntryExistsError`.
+
+#### `create(path, master_password)`
+- `ValueError` if `master_password == ""`. The minimum length policy belongs to the CLI, not here.
+- `VaultExistsError` if `path` exists.
+- Creates parent directories (mode `0o700`), generates the salt, uses `DEFAULT_ITERATIONS`, derives keys, encrypts the verifier, writes an empty-entries vault atomically with mode `0o600`, and returns the unlocked `Vault`.
+
+#### `unlock(path, master_password)`, in this exact order
+1. Read the attempts file. If `locked_until > time.time()`, raise `VaultLockedOutError(locked_until - time.time())` **without** deriving a key.
+2. If the vault file doesn't exist, raise `VaultNotFoundError(str(path))`.
+3. Parse and validate the structure. Any problem raises `TamperedVaultError`: invalid JSON or UTF-8, a missing or extra top-level key, a wrong type, `format != "spm-vault"`, `version != 1`, `kdf.name != "pbkdf2-hmac-sha256"`, `cipher != "aes-256-gcm"`, a salt that isn't 16 bytes, `iterations` that isn't an `int` (and not a `bool`) or is `< MIN_ITERATIONS`, bad base64 (`base64.b64decode(s, validate=True)`), a malformed entry, a duplicate entry id, or duplicate sites (casefold).
+4. Derive the keys. Decrypt `verifier` with AD `b"spm:v1:verifier"`. If that raises `DecryptionError` or the plaintext `!= VERIFIER_PLAINTEXT`, then:
+   - set `failures += 1`;
+   - if `failures >= MAX_FAILED_ATTEMPTS`, set `locked_until = time.time() + LOCKOUT_SECONDS` and `failures = 0`;
+   - write the attempts file and raise `WrongMasterPasswordError()`.
+5. Verify the MAC over `canonical_bytes(doc without "mac")`. On a mismatch, raise `TamperedVaultError`. This does **not** count as a failed password attempt.
+6. On success, delete the attempts file if present (ignore `FileNotFoundError`) and return the `Vault`.
+
+Entries don't need to be decrypted at unlock. If an entry field fails to decrypt later (in `get` or `update`), raise `TamperedVaultError`.
+
+#### Operations
+Every mutating operation (`add`, `update`, `delete`) persists immediately via an atomic write and recomputes the MAC. If the write fails, the in-memory state must stay as it was before the call.
+
+- `add(site, username, password, notes="")`: `ValueError` on an empty site (after strip) or an empty password. An empty username or notes is allowed. Raises `EntryExistsError(site)` if the site exists (casefold). Generates a new `id`, sets `created_at == updated_at = now`, encrypts the three fields with fresh IVs and per-field AAD, and returns the `Entry`.
+- `get(site)`: decrypts and returns the `Entry`. Raises `EntryNotFoundError(site)`.
+- `search(query)`: case-insensitive substring match of `query.strip().casefold()` against `site.casefold()`. Returns the matching site names (as stored), sorted by `casefold()`. An empty query returns every site. **Decrypts nothing.**
+- `list_sites()`: every site name, sorted by `casefold()`. Decrypts nothing.
+- `update(site, *, username=None, password=None, notes=None, new_site=None)`: `None` means "leave unchanged". Raises `EntryNotFoundError(site)`. `ValueError` if `password == ""` or `new_site` strips to empty. Raises `EntryExistsError(new_site)` if `new_site` collides (casefold) with a *different* entry. A change of case only (`"github.com"` to `"GitHub.com"`) is allowed. Keeps `id` and `created_at` and sets `updated_at = now`. Re-encrypts **all three** fields with fresh IVs, even unchanged ones, and returns the updated `Entry`. If all four arguments are `None`, it is a no-op that returns the current entry without writing.
+- `delete(site)`: raises `EntryNotFoundError(site)` and removes the entry otherwise.
+
+### Required tests (`tests/test_vault.py`), at minimum
+- Create then unlock round trip, and add/get/update/delete/search/list_sites behavior as specified, including casefold matching and uniqueness.
+- `create` on an existing path raises `VaultExistsError`, and `unlock` on a missing path raises `VaultNotFoundError`.
+- The file on disk contains no plaintext username, password, or notes, and does contain the site name in plaintext.
+- The file mode is `0o600`.
+- A wrong password raises `WrongMasterPasswordError`. After `MAX_FAILED_ATTEMPTS` failures, `unlock` raises `VaultLockedOutError` even with the correct password. After the window passes (monkeypatch `time.time`), the correct password works and the attempts file is deleted.
+- Tampering each of these raises `TamperedVaultError`: a site name, a timestamp, the iteration count (both lowered below the minimum and raised), the salt, one ciphertext byte of an entry field, swapping two entries' `password` blobs, removing an entry, the `mac` itself, truncated JSON, and garbage bytes.
+- Atomicity: if `os.replace` is monkeypatched to raise, the original file is unchanged, no `.tmp` file is left behind, and the in-memory vault state is unchanged.
+- Two `add`s of the same password give different ciphertexts.
+
+---
+
+## 4. `src/spm/generator.py` (Worker 3)
+
+```python
+DEFAULT_LENGTH: int = 20
+MIN_LENGTH: int = 8
+MAX_LENGTH: int = 128
+SYMBOLS: str = "!@#$%^&*()-_=+[]{};:,.<>?/~"
+
+def generate_password(length: int = DEFAULT_LENGTH, use_symbols: bool = True) -> str
+```
+- Alphabet: `string.ascii_lowercase + string.ascii_uppercase + string.digits`, plus `SYMBOLS` if `use_symbols`.
+- Every character comes from `secrets.choice`.
+- The result must contain at least one lowercase letter, one uppercase letter, one digit, and (if `use_symbols`) one symbol. To get this, regenerate the **whole** password until the condition holds (rejection sampling, which keeps the distribution uniform over valid passwords). Do not insert forced characters at fixed positions.
+- `ValueError` if `length < MIN_LENGTH` or `length > MAX_LENGTH`.
+
+Tests (`tests/test_generator.py`): length is honored, classes are present, symbols are excluded when `use_symbols=False`, bounds raise `ValueError`, many calls give distinct results, and the module doesn't import `random` (check `spm.generator.__dict__`).
+
+---
+
+## 5. `src/spm/cli.py` (Worker 3)
+
+### Entry point
+
+```python
+def build_parser() -> argparse.ArgumentParser
+def main(argv: Sequence[str] | None = None) -> int
+```
+- `main` parses `argv` (or `sys.argv[1:]` when `None`), runs the command, and **returns** an exit code. It does not call `sys.exit` itself; `__main__.py` and the `spm` console script handle that.
+- Program name: `spm`.
+
+### Vault path resolution
+`--vault PATH` (a global option, placed before the subcommand), else the environment variable `SPM_VAULT`, else `Path.home() / ".spm" / "vault.json"`. Expand `~` in all cases.
+
+### Input rules
+- **Every** password (master or entry) is read with `getpass.getpass(prompt)`. The module must `import getpass` and call `getpass.getpass(...)` (not `from getpass import getpass`) so tests can monkeypatch `getpass.getpass`. Never accept a password as a command-line argument.
+- Non-secret prompts (username, delete confirmation) use the built-in `input(prompt)`.
+- Master password prompt: `"Master password: "`.
+
+### Commands
+
+| Command | Arguments | Behavior |
+|---|---|---|
+| `init` | none | Prompts `"New master password: "` and `"Confirm master password: "`. Exit 1 if they don't match or the password is shorter than `MIN_MASTER_PASSWORD_LENGTH = 8`. Calls `Vault.create`. Prints `Vault created at <path>`. |
+| `add` | `site`, `--username U`, `--notes N`, `--generate`, `--length N` (default `generator.DEFAULT_LENGTH`), `--no-symbols` | Unlocks. If `--username` is absent, prompts `input("Username: ")`. With `--generate`, uses `generate_password(length, not no_symbols)` and does **not** print it. Otherwise prompts `"Password for <site>: "` and `"Confirm password: "` (exit 1 on mismatch or empty). Notes default to `""`. Prints `Added <site>` (plus ` (generated <N>-character password)` when generated). `--length`/`--no-symbols` without `--generate` is a usage error (exit 2, via `parser.error`). |
+| `view` | `site`, `--show` | Unlocks, calls `get`, prints the block below. The password shows as `********` unless `--show` is given. |
+| `search` | `query` | Unlocks, prints each matching site on its own line. With no matches, prints `No matching entries.` Exit 0 either way. |
+| `update` | `site`, `--username U`, `--notes N`, `--rename NEW`, `--password` (flag: prompt for a new password with confirmation), `--generate`, `--length`, `--no-symbols` | `--password` and `--generate` are mutually exclusive (argparse group). If no change option is given, it is a usage error (exit 2, via `parser.error`). Unlocks and calls `update`. Prints `Updated <final site name>`. |
+| `delete` | `site`, `--yes` | Unlocks and checks that the entry exists (`get`). Unless `--yes` is given, asks `input("Delete <site>? [y/N]: ")`, and only `y`/`yes` (case-insensitive) proceeds; otherwise prints `Cancelled.` and returns 1. Prints `Deleted <site>`. |
+| `list` | none | Unlocks and prints each site on its own line, or `Vault is empty.` |
+
+`view` output (exact labels, one per line):
+```
+Site:     <site>
+Username: <username>
+Password: <password or ********>
+Notes:    <notes>
+Created:  <created_at>
+Updated:  <updated_at>
+```
+
+### Error handling and exit codes
+Every `SPMError` is caught in `main`, printed to **stderr** as `error: <str(exc)>`, and mapped to a code. No tracebacks for expected errors.
+
+| Code | Condition |
+|---|---|
+| 0 | success |
+| 1 | `EntryNotFoundError`, `EntryExistsError`, `VaultNotFoundError`, `VaultExistsError`, `ValueError`, a password confirmation mismatch, a password that is too short or empty, a cancelled delete |
+| 2 | argparse usage error (argparse exits with 2 by itself; let `SystemExit` from `parse_args` propagate) |
+| 3 | `WrongMasterPasswordError` |
+| 4 | `TamperedVaultError` |
+| 5 | `VaultLockedOutError` |
+| 130 | `KeyboardInterrupt` or `EOFError` at a prompt (print a newline to stderr, then return 130) |
+
+`main` must never print a secret except the entry password in `view --show`.
+
+### Tests (`tests/test_cli.py`)
+Drive `main([...])` with `monkeypatch` on `getpass.getpass` and `builtins.input`, use `capsys` for output, and use `--vault <tmp path>`. Cover every command, every exit code above, the masked versus `--show` view, `--generate` storing a password of the right length, the usage errors, and `SPM_VAULT` env resolution. Using the real `Vault` is preferred, since by then it will exist. Until `vault.py` and `crypto.py` land you may develop against a fake that matches this contract, but the final tests must pass against the real modules.
+
+---
+
+## 6. Integration (orchestrator)
+
+After the workers finish, the orchestrator reads every module against this contract, runs the full suite, adds `tests/test_integration.py` (end-to-end flows through `main` and tampering of a real vault file), writes `README.md`, and commits.
