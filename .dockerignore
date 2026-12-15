@@ -24,3 +24,5 @@ Dockerfile
 .dockerignore
 .github
 docs
+.claude
+design-system
