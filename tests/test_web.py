@@ -361,6 +361,9 @@ def test_security_headers(client: TestClient) -> None:
         csp = headers["content-security-policy"]
         assert "default-src 'self'" in csp
         assert "script-src 'self'" in csp
+        assert "script-src 'self' https://static.cloudflareinsights.com;" in csp
+        assert "connect-src 'self' https://cloudflareinsights.com;" in csp
+        assert "unsafe-inline" not in csp and "unsafe-eval" not in csp
         assert "style-src 'self'" in csp
         assert "object-src 'none'" in csp
         assert "frame-ancestors 'none'" in csp
