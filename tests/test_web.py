@@ -500,3 +500,11 @@ def test_main_uses_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("SPM_PORT")
     web.main()
     assert captured["host"] == "0.0.0.0" and captured["port"] == 8000
+
+
+def test_tamper_messages_are_fixed_strings(client: TestClient) -> None:
+    create_vault(client)
+    add(client, "one.example")
+    for password in (PASSWORD, "wrong-password-here"):
+        body = client.post("/api/vault/tamper", json={"target": "site_name", "master_password": password}).json()
+        assert body["message"] in web.TAMPER_OUTCOMES.values()

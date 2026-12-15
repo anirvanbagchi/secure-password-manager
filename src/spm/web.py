@@ -71,6 +71,13 @@ SECURITY_HEADERS = {
 }
 HSTS_VALUE = "max-age=63072000; includeSubDomains"
 
+TAMPER_OUTCOMES = {
+    "TamperedVaultError": "The integrity check failed, so the vault refused to open.",
+    "WrongMasterPasswordError": "The master password was wrong, so the attack could not be tested.",
+    "VaultLockedOutError": "Unlocking is temporarily locked out after repeated wrong passwords.",
+    "VaultNotFoundError": "There is no vault to test.",
+}
+
 KDF_ENDPOINTS = frozenset({("POST", "/api/vault"), ("POST", "/api/unlock"), ("POST", "/api/vault/tamper")})
 api_limiter = RateLimiter(capacity=300, period=60)
 kdf_limiter = RateLimiter(capacity=20, period=60)
@@ -604,7 +611,7 @@ def tamper(body: TamperBody, request: Request) -> dict[str, Any]:
                 Vault.unlock(copy, body.master_password)
         except SPMError as exc:
             error = type(exc).__name__
-            message = str(exc) or error
+            message = TAMPER_OUTCOMES.get(error, "The vault could not be unlocked.")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     detected = error is not None and error != "WrongMasterPasswordError"

@@ -104,9 +104,12 @@ def _unlock(path: Path) -> Vault:
     return Vault.unlock(path, getpass.getpass("Master password: "))
 
 
-def _generated_password(args: argparse.Namespace) -> tuple[str, int]:
-    length = args.length if args.length is not None else generator.DEFAULT_LENGTH
-    return generator.generate_password(length, not args.no_symbols), length
+def _generate_length(args: argparse.Namespace) -> int:
+    return args.length if args.length is not None else generator.DEFAULT_LENGTH
+
+
+def _generated_password(args: argparse.Namespace) -> str:
+    return generator.generate_password(_generate_length(args), not args.no_symbols)
 
 
 def _cmd_init(args: argparse.Namespace, path: Path) -> int:
@@ -125,8 +128,8 @@ def _cmd_add(args: argparse.Namespace, path: Path) -> int:
     username = args.username if args.username is not None else input("Username: ")
     suffix = ""
     if args.generate:
-        password, length = _generated_password(args)
-        suffix = f" (generated {length}-character password)"
+        password = _generated_password(args)
+        suffix = f" (generated {_generate_length(args)}-character password)"
     else:
         password = _prompt_new_password(f"Password for {args.site}: ", "Confirm password: ")
     vault.add(args.site, username, password, args.notes or "")
@@ -158,7 +161,7 @@ def _cmd_update(args: argparse.Namespace, path: Path) -> int:
     vault = _unlock(path)
     new_password: str | None = None
     if args.generate:
-        new_password, _ = _generated_password(args)
+        new_password = _generated_password(args)
     elif args.password:
         new_password = _prompt_new_password("New password: ", "Confirm password: ")
     entry = vault.update(
